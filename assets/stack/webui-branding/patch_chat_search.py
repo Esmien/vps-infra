@@ -30,6 +30,7 @@ new = '''        # Strict phrase/all-terms search can fail on conversational que
             terms = [term for term in chat_search_terms(content_query) if len(term) >= 3][:5]
             if terms:
                 limit = min(max(count * 3, 15), 100)
+                search_condition = await get_chat_search_condition(UserModel(**__user__), getattr(__request__.state, 'metadata', None))
                 partials = await asyncio.gather(
                     *(
                         Chats.get_chats_by_user_id_and_search_text(
@@ -38,6 +39,7 @@ new = '''        # Strict phrase/all-terms search can fail on conversational que
                             include_archived=False,
                             skip=0,
                             limit=limit,
+                            where=search_condition,
                         )
                         for term in terms
                     )
