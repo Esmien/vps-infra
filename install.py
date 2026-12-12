@@ -1939,6 +1939,14 @@ class Installer:
             self.compose("build", service, stream=True, timeout=3600)
             ok(f"{img} собран")
 
+        # Персональные песочницы используют локально собираемый образ из отдельного
+        # шаблона, поэтому основной compose его не перечисляет.
+        sandbox_image = "esmien/open-terminal-ipatool:2.8.1"
+        sandbox_context = self.compose_dir / "sandbox-users"
+        if (sandbox_context / "Dockerfile").is_file() and not self.image_exists(sandbox_image):
+            info(f"собираю {sandbox_image} для персональных песочниц")
+            self.run(["docker", "build", "-t", sandbox_image, str(sandbox_context)], stream=True, timeout=3600)
+
         # Остальные образы тянем только если их нет: :latest-теги не должны
         # молча обновляться при повторном запуске установщика.
         missing = False

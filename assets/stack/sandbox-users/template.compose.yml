@@ -5,8 +5,9 @@
 # (~/.local, ~/bin). Общий слой — только образ.
 services:
   terminal:
-    # Пин по дайджесту: :latest — rolling-тег, тот же тег со временем указывает на другой код.
-    image: ghcr.io/open-webui/open-terminal@sha256:b3d522abeb4cf62a4cdbdc63575bb8631205b361bcfab9052131b1f951f7ba19
+    # Локальный образ: базовый digest и ipatool с проверкой SHA256 — в Dockerfile.
+    image: esmien/open-terminal-ipatool:2.8.1
+    pull_policy: never
     container_name: ot-u-${SB_SLUG}
     restart: always
     user: "1000:1000"
