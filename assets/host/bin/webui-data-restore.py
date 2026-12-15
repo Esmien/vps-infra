@@ -2,9 +2,10 @@
 """Restore Open WebUI files (uploads + generated images + sandbox user artifacts)
 from the Telegram file bot.
 
-Reads the newest `webui_data` set from the tg-registry (local file, or the copy in the
-private hermes-state repo when the host is fresh), downloads every part through the Bot
-API, verifies sha256 of the joined archive and unpacks it:
+Supports both the incremental media format (newest `webui_data` set carries a
+`media_manifest.json`; blobs of unchanged files may live in older retained sets)
+and legacy full archives (single tar.gz). Every part is downloaded through the
+Bot API and verified by sha256 before unpacking:
 
   * `uploads/…`, `generated_images/…` → `/home/ai_service/webui_data/`
   * `sandbox_users/<slug>/…` → `/home/ai_service/sandbox/users/<slug>/` (members are
@@ -29,7 +30,6 @@ import sys
 import tarfile
 import urllib.request
 from pathlib import Path
-from datetime import datetime, timezone
 
 sys.path.insert(0, "/home/ai_service/notifications")
 import monitor  # noqa: E402
@@ -39,6 +39,7 @@ WORK = Path("/var/lib/webui-data-backup/restore")
 WEBUI_DATA = Path("/home/ai_service/webui_data")
 SANDBOX_USERS = Path("/home/ai_service/sandbox/users")
 SANDBOX_PREFIX = "sandbox_users"
+MANIFEST_NAME = "media_manifest.json"
 SB_UID = SB_GID = 1000  # open-terminal sandbox runs as 1000:1000 (ubuntu)
 DB_NAME = "webui_data"
 AI_USER = "ai_service"
@@ -58,11 +59,15 @@ def fetch_registry(url: str | None) -> dict:
     return json.loads(path.read_text())
 
 
-def newest_set(registry: dict) -> dict:
-    sets = [s for s in registry.get("sets", []) if isinstance(s, dict) and s.get("db") == DB_NAME]
-    if not sets:
-        raise SystemExit(f"no '{DB_NAME}' set in registry")
-    return max(sets, key=lambda s: str(s.get("created_at", "")))
+def webui_sets(registry: dict) -> list[dict]:
+    """All complete webui_data sets, newest first."""
+    sets = [
+        s for s in registry.get("sets", [])
+        if isinstance(s, dict) and s.get("db") == DB_NAME and s.get("dump") and s.get("parts")
+    ]
+    complete = [s for s in sets if s.get("complete", True)]
+    chosen = complete or sets
+    return sorted(chosen, key=lambda s: str(s.get("created_at", "")), reverse=True)
 
 
 def http_get(url: str, timeout: int = 600) -> bytes:
@@ -76,6 +81,9 @@ def download(token: str, entry: dict, work: Path) -> Path:
     parts = sorted(entry.get("parts") or [], key=lambda p: str(p.get("name")))
     work.mkdir(parents=True, exist_ok=True)
     joined = work / name
+    if joined.is_file() and int(entry.get("size") or 0) == joined.stat().st_size:
+        log(f"  ✓ {name} уже скачан")
+        return joined
     total_expected = int(entry.get("size") or 0)
     with joined.open("wb") as out:
         for part in parts:
@@ -162,7 +170,25 @@ def _slug_of(name: str) -> str:
     return parts[1] if len(parts) >= 2 else ""
 
 
+def read_manifest(archive: Path) -> dict | None:
+    try:
+        with tarfile.open(archive) as tar:
+            handle = tar.extractfile(MANIFEST_NAME)
+            if handle is None:
+                return None
+            data = json.loads(handle.read().decode("utf-8"))
+    except (KeyError, tarfile.TarError, json.JSONDecodeError, OSError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("files"), dict) else None
+
+
+def archive_names(archive: Path) -> set[str]:
+    with tarfile.open(archive) as tar:
+        return {_norm(m.name) for m in tar.getmembers() if m.isfile()}
+
+
 def extract(archive: Path, target: Path, force: bool) -> None:
+    """Legacy full-archive restore (single tar.gz, no media_manifest.json)."""
     with tarfile.open(archive) as tar:
         members = tar.getmembers()
         for m in members:
@@ -209,11 +235,91 @@ def extract(archive: Path, target: Path, force: bool) -> None:
         for slug in wanted:
             user_dir = SANDBOX_USERS / slug
             _chown_tree(user_dir, SB_UID, SB_GID)
-            # provisioner требует root-owned .agents — возвращаем как было
             agents = user_dir / ".agents"
             if agents.is_dir():
                 _chown_tree(agents, 0, 0)
             log(f"extracted sandbox user {slug} → {user_dir}")
+
+
+def extract_incremental(archives_newest_first: list[Path], manifest: dict,
+                        target: Path, force: bool) -> None:
+    needed = {_norm(str(k)): v for k, v in manifest["files"].items()}
+    if not needed:
+        log("manifest пуст — восстанавливать нечего")
+        return
+    if target.is_dir() and any(target.iterdir()):
+        if not force:
+            raise SystemExit(f"{target} is not empty — use --force to overwrite")
+        _wipe(target)
+
+    extracted: set[str] = set()
+    touched_slugs: set[str] = set()
+    skipped_slugs: set[str] = set()
+    data_extracted: list[str] = []
+
+    for archive in archives_newest_first:
+        with tarfile.open(archive) as tar:
+            members = []
+            for m in tar.getmembers():
+                m.name = _norm(m.name)
+                if not m.isfile() or m.name == MANIFEST_NAME:
+                    continue
+                if m.name not in needed or m.name in extracted:
+                    continue
+                if m.name.startswith(SANDBOX_PREFIX + "/"):
+                    slug = _slug_of(m.name)
+                    user_dir = SANDBOX_USERS / slug
+                    if user_dir.exists() and any(user_dir.iterdir()) and not force:
+                        if slug not in skipped_slugs:
+                            skipped_slugs.add(slug)
+                            log(f"skip {slug}: {user_dir} exists and is not empty (use --force)")
+                        continue
+                members.append(m)
+            if not members:
+                continue
+            data_members = [m for m in members if not m.name.startswith(SANDBOX_PREFIX + "/")]
+            sb_members = [m for m in members if m.name.startswith(SANDBOX_PREFIX + "/")]
+            if data_members:
+                names = [m.name for m in data_members]
+                _extract_members(tar, data_members, target)
+                for name in names:
+                    data_extracted.append(name)
+                    extracted.add(name)
+            if sb_members:
+                # _strip_prefix переписывает m.name при распаковке — запомнить до неё
+                sb_records = [(m.name, _slug_of(m.name)) for m in sb_members]
+                SANDBOX_USERS.mkdir(parents=True, exist_ok=True)
+                _extract_members(tar, sb_members, SANDBOX_USERS, rename=True)
+                for name, slug in sb_records:
+                    extracted.add(name)
+                    touched_slugs.add(slug)
+
+    for name in data_extracted:
+        try:
+            shutil.chown(target / name, AI_USER, AI_USER)
+        except (KeyError, PermissionError, OSError):
+            pass
+    if data_extracted:
+        try:
+            shutil.chown(target, AI_USER, AI_USER)
+        except (KeyError, PermissionError, OSError):
+            pass
+        log(f"extracted {len(data_extracted)} webui data files into {target}")
+
+    for slug in sorted(touched_slugs):
+        user_dir = SANDBOX_USERS / slug
+        _chown_tree(user_dir, SB_UID, SB_GID)
+        agents = user_dir / ".agents"
+        if agents.is_dir():
+            _chown_tree(agents, 0, 0)
+        log(f"extracted sandbox user {slug} → {user_dir}")
+
+    missing = sorted(set(needed) - extracted)
+    if missing:
+        raise SystemExit(
+            f"{len(missing)} файлов из манифеста не нашлось в скачанных наборах, "
+            f"например {missing[0]} — цепочка инкрементов неполная"
+        )
 
 
 def main() -> int:
@@ -228,17 +334,35 @@ def main() -> int:
     if not token:
         raise SystemExit("FILE_BOT_TOKEN missing (notifications/.env)")
 
-    entry = newest_set(fetch_registry(args.registry))
+    entries = webui_sets(fetch_registry(args.registry))
+    if not entries:
+        raise SystemExit(f"no '{DB_NAME}' set in registry")
+    newest = entries[0]
     log(
-        f"set: {entry['dump']} · {int(entry.get('size', 0)) / 1024**2:.0f} MB · "
-        f"{len(entry.get('parts') or [])} parts · {entry.get('created_at')}"
+        f"set: {newest['dump']} · {int(newest.get('size', 0)) / 1024**2:.0f} MB · "
+        f"{len(newest.get('parts') or [])} parts · {newest.get('created_at')}"
     )
     if args.dry_run:
-        log("[dry-run] nothing downloaded")
+        log(f"[dry-run] candidate sets: {len(entries)}; nothing downloaded")
         return 0
 
-    archive = download(token, entry, WORK)
-    extract(archive, Path(args.target), args.force)
+    archive = download(token, newest, WORK)
+    manifest = read_manifest(archive)
+    archives = [archive]
+    if manifest is not None:
+        needed = {_norm(str(k)) for k in manifest["files"]}
+        have = archive_names(archive)
+        for entry in entries[1:]:
+            if needed <= have:
+                break
+            extra = download(token, entry, WORK)
+            archives.append(extra)
+            have |= archive_names(extra)
+        log(f"incremental chain: {len(archives)} set(s), {len(manifest['files'])} files in manifest")
+        extract_incremental(archives, manifest, Path(args.target), args.force)
+    else:
+        log("legacy full archive (no manifest)")
+        extract(archive, Path(args.target), args.force)
     log("done")
     return 0
 

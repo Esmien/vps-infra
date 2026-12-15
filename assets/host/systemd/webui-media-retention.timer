@@ -1,0 +1,10 @@
+[Unit]
+Description=Open WebUI: daily media retention run (04:45 UTC, after weekly backup)
+
+[Timer]
+OnCalendar=*-*-* 04:45:00 UTC
+Persistent=true
+Unit=webui-media-retention.service
+
+[Install]
+WantedBy=timers.target

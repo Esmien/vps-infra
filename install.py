@@ -307,6 +307,7 @@ CORE_TIMERS = [
     "owui-avatar-sync.timer",
     "webui-data-backup.timer",
     "webui-generated-images-retention.timer",
+    "webui-media-retention.timer",
     "hermes-history-backup.timer",
     "secrets-offsite-backup.timer",
 ]
@@ -345,6 +346,7 @@ HOST_BIN_SCRIPTS = [
     "webui-data-backup.py",
     "webui-data-restore.py",
     "webui-generated-images-retention.sh",
+    "webui-media-retention.py",
     "hermes-boot-notify.sh",
     "hermes-state-backup.sh",
     "hermes-state-watch.sh",
@@ -1456,20 +1458,35 @@ class Installer:
             return None
 
     def latest_registry_sets(self, registry: dict) -> list[dict]:
-        """Последний набор на каждую базу (webui_db, litellm_db) и архив файлов WebUI."""
+        """Последний набор на базу (webui_db, litellm_db) + вся цепочка webui_data.
+
+        Медиа-наборы webui_data инкрементальные: самый свежий несёт полный
+        манифест, а байты неизменённых файлов лежат в предыдущих наборах
+        реестра (обычно 3). Поэтому скачиваем их все, новые первыми.
+        """
         sets = [
             item for item in registry.get("sets", [])
             if isinstance(item, dict) and item.get("dump") and item.get("parts")
         ]
         best: dict[str, dict] = {}
-        for entry in sorted(sets, key=lambda s: str(s.get("created_at") or "")):
+        webui_data: list[dict] = []
+        incomplete_webui: list[dict] = []
+        for entry in sorted(sets, key=lambda s: str(s.get("created_at") or ""), reverse=True):
             db = str(entry.get("db") or "")
-            if db in RESTORE_DBS:
-                best[db] = entry
-        for db, entry in best.items():
-            if not entry.get("complete", True):
+            if db == "webui_data":
+                (webui_data if entry.get("complete", True) else incomplete_webui).append(entry)
+            elif db in RESTORE_DBS:
+                best.setdefault(db, entry)
+        if not webui_data and incomplete_webui:
+            webui_data = incomplete_webui
+        for db in ("webui_db", "litellm_db"):
+            entry = best.get(db)
+            if entry and not entry.get("complete", True):
                 warn(f"{db}: последний набор {entry.get('dump')} помечен как неполный")
-        return [best[db] for db in RESTORE_DBS if db in best]
+        if webui_data and not webui_data[0].get("complete", True):
+            warn(f"webui_data: набор {webui_data[0].get('dump')} помечен как неполный")
+        ordered = [best[db] for db in ("webui_db", "litellm_db") if db in best]
+        return ordered + webui_data
 
     def sets_from_updates(self, token: str) -> list[dict]:
         """Fallback: файлы, которые владелец переслал боту (реестра нет/недоступен)."""
@@ -1514,17 +1531,22 @@ class Installer:
                 }
             )
         best: dict[str, dict] = {}
+        webui_data: list[dict] = []
         for entry in grouped.values():
             entry["parts"].sort(key=lambda part: part["name"])
             entry["size"] = sum(int(part.get("size") or 0) for part in entry["parts"])
             db = entry["db"]
-            if db in ("webui_db", "litellm_db") and (
+            if db == "webui_data":
+                entry["complete"] = True
+                webui_data.append(entry)
+            elif db in ("webui_db", "litellm_db") and (
                 db not in best or entry["created_at"] > best[db]["created_at"]
             ):
                 best[db] = entry
         if best:
             info("из getUpdates: " + ", ".join(f"{db} ← {entry['dump']}" for db, entry in best.items()))
-        return [best[db] for db in ("webui_db", "litellm_db") if db in best]
+        webui_data.sort(key=lambda e: e["created_at"], reverse=True)
+        return [best[db] for db in ("webui_db", "litellm_db") if db in best] + webui_data
 
     def tg_download(self, token: str, part: dict) -> bytes:
         name = str(part.get("name") or "?")
@@ -2117,6 +2139,19 @@ $$;
             return
         self.ensure_dir(WEBUI_DATA, 0o755, AI_USER)
 
+        manifest = None
+        try:
+            with tarfile.open(archive) as tar:
+                handle = tar.extractfile("media_manifest.json")
+                if handle is not None:
+                    manifest = json.loads(handle.read().decode("utf-8"))
+        except (KeyError, tarfile.TarError, json.JSONDecodeError, OSError):
+            manifest = None
+        if isinstance(manifest, dict) and isinstance(manifest.get("files"), dict):
+            self.extract_manifest_data(archives, manifest)
+            self.changed.append(str(archive))
+            return
+
         def _sb_member(member, dest):
             if member.name.startswith(SANDBOX_PREFIX + "/"):
                 member.name = member.name[len(SANDBOX_PREFIX) + 1:]
@@ -2161,6 +2196,93 @@ $$;
         self.run(["chown", "-R", f"{AI_USER}:{AI_USER}", str(WEBUI_DATA)])
         ok(f"файлы WebUI восстановлены из {archive.name}")
         self.changed.append(str(archive))
+
+    def extract_manifest_data(self, archives: list[Path], manifest: dict) -> None:
+        """Распаковать инкрементальную цепочку webui_data по media_manifest.json.
+
+        Байты неизменённых файлов лежат в более старых наборах реестра; файлы
+        собираются из архивов от нового к старому, пока не наберётся весь манифест.
+        """
+        needed = {str(k) for k in manifest.get("files", {})}
+
+        def _sb_member(member, dest):
+            if member.name.startswith(SANDBOX_PREFIX + "/"):
+                member.name = member.name[len(SANDBOX_PREFIX) + 1:]
+            return tarfile.data_filter(member, dest)
+
+        extracted: set[str] = set()
+        touched_slugs: set[str] = set()
+        skipped_slugs: set[str] = set()
+        data_count = 0
+        try:
+            for archive in archives:
+                with tarfile.open(archive) as tar:
+                    members = []
+                    for member in tar.getmembers():
+                        while member.name.startswith("./"):
+                            member.name = member.name[2:]
+                        if not member.isfile() or member.name == "media_manifest.json":
+                            continue
+                        if member.name not in needed or member.name in extracted:
+                            continue
+                        if member.name.startswith(SANDBOX_PREFIX + "/"):
+                            slug = member.name.split("/")[1] if member.name.count("/") >= 1 else ""
+                            user_dir = SANDBOX_USERS / slug
+                            if (
+                                not self.args.restore
+                                and user_dir.is_dir()
+                                and any(user_dir.iterdir())
+                            ):
+                                if slug not in skipped_slugs:
+                                    skipped_slugs.add(slug)
+                                    info(f"каталог песочницы уже не пуст, не трогаю: {slug}")
+                                continue
+                        members.append(member)
+                    if not members:
+                        continue
+                    sandbox = [m for m in members if m.name.startswith(SANDBOX_PREFIX + "/")]
+                    plain = [m for m in members if not m.name.startswith(SANDBOX_PREFIX + "/")]
+                    if plain:
+                        names = [m.name for m in plain]
+                        try:
+                            tar.extractall(WEBUI_DATA, members=plain, filter="data")
+                        except TypeError:  # Python < 3.12
+                            tar.extractall(WEBUI_DATA, members=plain)
+                        extracted.update(names)
+                        data_count += len(names)
+                    if sandbox:
+                        self.ensure_dir(SANDBOX_USERS, 0o700, "ubuntu")
+                        records = [
+                            (m.name, m.name.split("/")[1] if m.name.count("/") >= 1 else "")
+                            for m in sandbox
+                        ]
+                        try:
+                            tar.extractall(SANDBOX_USERS, members=sandbox, filter=_sb_member)
+                        except TypeError:  # Python < 3.12
+                            tar.extractall(SANDBOX_USERS, members=sandbox)
+                        for name, slug in records:
+                            extracted.add(name)
+                            touched_slugs.add(slug)
+        except (tarfile.TarError, OSError) as exc:
+            die(f"не удалось распаковать наборы webui_data: {exc}")
+
+        for slug in sorted(touched_slugs):
+            user_dir = SANDBOX_USERS / slug
+            self.run(["chown", "-R", f"{SANDBOX_UID}:{SANDBOX_GID}", str(user_dir)])
+            agents = user_dir / ".agents"
+            if agents.is_dir():  # provisioner требует root-owned .agents
+                self.run(["chown", "-R", "root:root", str(agents)])
+        self.run(["chown", "-R", f"{AI_USER}:{AI_USER}", str(WEBUI_DATA)])
+        missing = sorted(needed - extracted)
+        if missing:
+            die(
+                f"{len(missing)} файлов из манифеста webui_data не нашлось в скачанных наборах, "
+                f"например {missing[0]}"
+            )
+        ok(
+            f"файлы WebUI восстановлены по манифесту: {data_count} файлов + "
+            f"{len(touched_slugs)} песочниц"
+        )
 
     def find_dump(self, db: str) -> Path | None:
         candidates: list[Path] = []

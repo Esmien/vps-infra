@@ -1,0 +1,9 @@
+[Unit]
+Description=Open WebUI: 7-day retention for uploads and sandbox files/input (Knowledge protected)
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/webui-media-retention.py
+StandardOutput=journal
+StandardError=journal
