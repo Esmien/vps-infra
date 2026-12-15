@@ -183,7 +183,7 @@ def probe_error_rate() -> tuple[bool, str, str]:
     _, rows = psql(
         "select coalesce(nullif(model_group,''),'(без группы)') || ' / ' || call_type || ' — ' || count(*) "
         f"from \"LiteLLM_SpendLogs\" where {where} and status <> 'success' "
-        "group by 1 order by count(*) desc limit 5;"
+        "group by model_group, call_type order by count(*) desc limit 5;"
     )
     breakdown = "; ".join(r for r in rows.splitlines() if r.strip())
     return True, detail, breakdown
