@@ -167,6 +167,7 @@ HOST_BIN=(
     webui-generated-images-retention.sh
     webui-data-backup.py
     webui-data-restore.py
+    webui-media-retention.py
     owui-signup-approver.py
     tor-rotate.sh
     fw-guard-postgres.sh
@@ -188,6 +189,8 @@ HOST_UNITS=(
     litellm-spend-retention.service litellm-spend-retention.timer
     postgres-backup.service postgres-backup.timer postgres-backup-notify.service postgres-backup-notify.timer
     webui-data-backup.service webui-data-backup.timer
+    webui-generated-images-retention.service webui-generated-images-retention.timer
+    webui-media-retention.service webui-media-retention.timer
     hermes-history-backup.service hermes-history-backup.timer
     secrets-offsite-backup.service secrets-offsite-backup.timer
     ai-memory-backup.service ai-memory-backup.timer
