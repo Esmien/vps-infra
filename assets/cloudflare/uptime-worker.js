@@ -69,16 +69,15 @@ async function check(env) {
           `Проверка: Cloudflare Worker, каждую минуту`,
       );
       action = "alert";
+      // State is written only on a transition: the free KV tier allows 1000
+      // put/day, one write per minute (1440/day) exceeds it and from ~16:40
+      // UTC every put throws, so alerts would repeat every minute.
       await env.STATE.put("state", JSON.stringify({ status: "fail", last_alert: now }));
-    } else {
-      await env.STATE.put("state", JSON.stringify({ status: "fail", last_alert: prev.last_alert || 0 }));
     }
   } else if (prev.status === "fail") {
     const downtime = Math.round((now - (prev.last_alert || now)) / 60000);
     await sendTelegram(env, `🟢 VPS снова отвечает (простой ~${downtime} мин)\nВремя: ${new Date(now).toISOString().replace(/\.\d+Z$/, "Z")}`);
     action = "recovery";
-    await env.STATE.put("state", JSON.stringify({ status: "ok", last_alert: 0 }));
-  } else {
     await env.STATE.put("state", JSON.stringify({ status: "ok", last_alert: 0 }));
   }
 
