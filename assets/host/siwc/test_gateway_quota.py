@@ -102,4 +102,27 @@ for name, method, events, payload, upstream_status, expect in cases:
         extra = ' | has_text=' + str('pong' in body)
     ok = ok and passed
     print(('OK  ' if passed else 'FAIL'), name, '->', status, '(expect', str(expect) + ')', extra)
+
+# session-id для кэша подписки: один и тот же на всех ходах чата, разный для разных чатов/моделей.
+turn1 = {'model': 'gpt-6.3-astra', 'input': [
+    {'role': 'developer', 'content': [{'type': 'input_text', 'text': 'sys'}]},
+    {'role': 'user', 'content': [{'type': 'input_text', 'text': 'first'}]}]}
+turn2 = {'model': 'gpt-6.3-astra', 'input': [
+    {'role': 'developer', 'content': [{'type': 'input_text', 'text': 'sys'}]},
+    {'role': 'user', 'content': [{'type': 'input_text', 'text': 'first'}]},
+    {'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'ok'}]},
+    {'role': 'user', 'content': [{'type': 'input_text', 'text': 'second'}]}]}
+other = {'model': 'gpt-6.3-astra', 'input': [
+    {'role': 'developer', 'content': [{'type': 'input_text', 'text': 'sys'}]},
+    {'role': 'user', 'content': [{'type': 'input_text', 'text': 'another'}]}]}
+chat = {'model': 'gpt-6.3-astra', 'input': gw.convert_messages(
+    [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'first'}])}
+s1, s2 = gw.session_id_for(turn1), gw.session_id_for(turn2)
+s3, s4 = gw.session_id_for(other), gw.session_id_for(chat)
+assert s1 == s2, 'turn 2 must reuse chat session-id'
+assert s1 != s3, 'another chat must get another session-id'
+assert s1 == s4, 'chat conversion must derive the same session-id'
+assert gw.session_id_for(turn1, 'client-sid') == 'client-sid'
+assert gw.session_id_for({'model': 'm', 'prompt_cache_key': ' pk '}) == 'pk'
+print('OK   session-id derivation')
 print('ALL PASSED' if ok else 'FAILURES PRESENT')

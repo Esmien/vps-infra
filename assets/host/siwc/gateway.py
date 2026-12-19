@@ -14,6 +14,7 @@ Endpoints:
 Creds: AUTH_FILE (default /root/siwc/auth.json), refreshed in place, 0600.
 Nothing secret is ever logged.
 """
+import hashlib
 import http.client
 import itertools
 import json
@@ -92,10 +93,59 @@ def access_token(force=False):
         return creds['access_token']
 
 
-def upstream(method, path, body=None, token=None, stream=False):
+def _content_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict) and isinstance(part.get('text'), str):
+                parts.append(part['text'])
+        return '\n'.join(parts)
+    return ''
+
+
+def session_id_for(body, incoming=None):
+    """Стабильный id беседы для заголовка апстрима `session-id`.
+
+    Бэкенд подписки маршрутизирует кэш промпта по HTTP-заголовку session-id
+    (тело prompt_cache_key игнорируется). Без стабильного заголовка запросы
+    попадают на разные машины и cached_tokens остаётся 0. Берём явный
+    заголовок/prompt_cache_key клиента, иначе выводим из модели, инструкций,
+    первого system/developer и первого user сообщения: одинаково на всех
+    ходах одного чата и по-разному между чатами.
+    """
+    if incoming:
+        return incoming
+    key = body.get('prompt_cache_key')
+    if isinstance(key, str) and key.strip():
+        return key.strip()
+    dev = str(body.get('instructions') or '')
+    first_user = ''
+    for item in body.get('input') or []:
+        if not isinstance(item, dict):
+            continue
+        role = item.get('role')
+        text = _content_text(item.get('content'))
+        if not text and isinstance(item.get('text'), str):
+            text = item['text']
+        if role in ('system', 'developer') and not dev:
+            dev = text
+        elif role == 'user' and not first_user:
+            first_user = text
+        if dev and first_user:
+            break
+    blob = '\x00'.join((str(body.get('model') or ''), dev, first_user))
+    digest = hashlib.sha256(blob.encode('utf-8', 'ignore')).hexdigest()[:32]
+    return str(uuid.UUID(digest))
+
+
+def upstream(method, path, body=None, token=None, stream=False, session_id=None):
     conn = http.client.HTTPSConnection(API_HOST, timeout=TIMEOUT)
     headers = {'Authorization': 'Bearer ' + (token or access_token()),
                'Content-Type': 'application/json'}
+    if session_id:
+        headers['session-id'] = session_id
     payload = json.dumps(body).encode() if body is not None else None
     conn.request(method, path, payload, headers)
     return conn, conn.getresponse()
@@ -372,6 +422,14 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get('Content-Length') or 0)
         return json.loads(self.rfile.read(n) or b'{}')
 
+    def client_session_id(self):
+        headers = getattr(self, 'headers', None) or {}
+        for name in ('session-id', 'x-session-id'):
+            val = headers.get(name)
+            if val and val.strip():
+                return val.strip()
+        return None
+
     # ------------------------------------------------------------------- routes
     def do_GET(self):
         if self.path.startswith('/healthz'):
@@ -411,15 +469,17 @@ class Handler(BaseHTTPRequestHandler):
         want_stream = bool(body.get('stream'))
         body['store'] = False
         body['stream'] = True
+        sid = session_id_for(body, self.client_session_id())
         try:
-            conn, resp = upstream('POST', '/v1/responses', body)
+            conn, resp = upstream('POST', '/v1/responses', body, session_id=sid)
         except Exception as exc:  # noqa: BLE001
             log('responses error', type(exc).__name__)
             return self.err(502, 'upstream failed')
         if resp.status == 401:
             conn.close()
             try:
-                conn, resp = upstream('POST', '/v1/responses', body, token=access_token(force=True))
+                conn, resp = upstream('POST', '/v1/responses', body,
+                                      token=access_token(force=True), session_id=sid)
             except Exception:
                 return self.err(502, 'auth refresh failed')
         if FAKE_QUOTA:
@@ -526,8 +586,13 @@ class Handler(BaseHTTPRequestHandler):
         log('chat', model, 'stream' if body.get('stream') else 'sync')
         want_stream = bool(body.get('stream'))
         upstream_body = build_responses_body(body)
+        incoming = self.client_session_id()
+        if not incoming:
+            key = body.get('prompt_cache_key')
+            incoming = key.strip() if isinstance(key, str) and key.strip() else None
+        sid = session_id_for(upstream_body, incoming)
         try:
-            conn, resp = upstream('POST', '/v1/responses', upstream_body)
+            conn, resp = upstream('POST', '/v1/responses', upstream_body, session_id=sid)
         except Exception as exc:  # noqa: BLE001
             log('chat upstream error', type(exc).__name__)
             return self.err(502, 'upstream failed')
@@ -535,7 +600,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
             try:
                 conn, resp = upstream('POST', '/v1/responses', upstream_body,
-                                      token=access_token(force=True))
+                                      token=access_token(force=True), session_id=sid)
             except Exception:
                 return self.err(502, 'auth refresh failed')
         if FAKE_QUOTA:
