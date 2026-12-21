@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Create a short-lived OpenCode phone pairing file without printing secrets."""
+import argparse
+import base64
+import json
+import os
+import subprocess
+import urllib.request
+from pathlib import Path
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--output-dir', default='/root/.cache/opencode-pairing')
+args = parser.parse_args()
+output_dir = Path(args.output_dir).resolve()
+output_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+os.umask(0o077)
+password = Path('/etc/opencode-server.env').read_text().split('=', 1)[1].strip()
+request = urllib.request.Request(
+    'http://127.0.0.1:49374/api/pair',
+    method='POST',
+    headers={'Authorization': 'Basic ' + base64.b64encode(('opencode:' + password).encode()).decode()},
+)
+with urllib.request.urlopen(request, timeout=15) as response:
+    pair = json.load(response)
+assert isinstance(pair.get('code'), str) and pair['code']
+url = 'https://opencode.esmien.ru/auth/connect/' + pair['code']
+text_path = output_dir / 'opencode-pairing.txt'
+qr_path = output_dir / 'opencode-pairing-qr.png'
+text_path.write_text(url + '\n')
+# stdin keeps the one-time pairing secret out of the process command line.
+subprocess.run(['qrencode', '-o', str(qr_path), '-s', '16', '-m', '4', '-l', 'M'], input=url.encode(), check=True)
+print(json.dumps({'pairing_file': str(text_path), 'qr_file': str(qr_path), 'expires_in_seconds': pair['expires_in']}))

@@ -1,0 +1,21 @@
+[Unit]
+Description=OpenCode v2 headless server (loopback only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/root
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=TMPDIR=/var/cache/opencode/tmp
+EnvironmentFile=/etc/opencode-server.env
+ExecStart=/usr/local/bin/opencode serve --service --hostname 127.0.0.1 --port 49374
+Restart=always
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
