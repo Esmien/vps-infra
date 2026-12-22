@@ -128,7 +128,10 @@ rsync -a --delete \
     --exclude '__pycache__/' \
     "$HERMES_HOME/skills/" "$REPO_DIR/hermes/skills/"
 
-rsync -a --delete --exclude "__pycache__/" "$HERMES_HOME/plugins/" "$REPO_DIR/hermes/plugins/"
+# тесты плагинов в снимок не идут: для восстановления не нужны, а в фикстурах
+# встречаются строки вида sk-... и guard валит коммит (инцидент 22.12.2026)
+rsync -a --delete --delete-excluded --exclude "__pycache__/" --exclude "tests/" --exclude "test_*.py" \
+    "$HERMES_HOME/plugins/" "$REPO_DIR/hermes/plugins/"
 rsync -a --delete "$HERMES_HOME/hooks/"   "$REPO_DIR/hermes/hooks/"
 # agent-hooks — предохранители вызовов инструментов (ssh-only-gate и пр.);
 # без них fail_closed-хук на восстановленной машине блокирует все инструменты.
