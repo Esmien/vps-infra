@@ -9,6 +9,9 @@ services:
       - /root/litellm-chatgpt:/tokens          # ChatGPT/Codex OAuth (chatgpt/ provider); must stay writable — refresh token rotates
     ports:
       - "127.0.0.1:4000:4000"
+    env_file:
+      - path: /root/.secrets/litellm-experiential-credits.env
+        required: false
     environment:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
       CHATGPT_TOKEN_DIR: /tokens

@@ -17,6 +17,17 @@ general_settings:
   # Мастер-ключ по-прежнему работает как Bearer для API — это и есть break-glass.
   disable_env_credential_login: true
   forward_client_headers_to_llm_api: true
+  pass_through_endpoints:
+    - id: experiential-credits
+      path: /v1/experiential/credits
+      target: https://api.experientiallabs.ai/api/v1/credits
+      auth: true
+      methods: [GET]
+      include_subpath: false
+      forward_headers: false
+      timeout: 6
+      headers:
+        Authorization: Bearer os.environ/EXPERIENTIAL_CREDITS_API_KEY
   # Кто стоит перед LiteLLM: только локальный nginx (127.0.0.1:4000 -> docker-proxy).
   # Нужно, чтобы login-throttle считал лимиты по РЕАЛЬНОМУ IP клиента из X-Forwarded-For,
   # а не по адресу прокси. Без этого все попытки входа из интернета идут одним ведром.
