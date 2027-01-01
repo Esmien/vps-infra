@@ -6,6 +6,8 @@ services:
     command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "1"]
     volumes:
       - ./litellm/config.yaml:/app/config.yaml:ro
+      # v1.108.8 cost fix: manual price card beats OpenCode Go streaming usage.cost (see litellm/patches/README.md)
+      - ./litellm/patches/streaming_chunk_builder_utils.py:/app/.venv/lib/python3.13/site-packages/litellm/litellm_core_utils/streaming_chunk_builder_utils.py:ro
       - /root/litellm-chatgpt:/tokens          # ChatGPT/Codex OAuth (chatgpt/ provider); must stay writable — refresh token rotates
     ports:
       - "127.0.0.1:4000:4000"
